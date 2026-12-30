@@ -43,6 +43,7 @@ Kommandozeile:
 
 ```
 partfocus-cli <datei.mscz | ordner> [--sound=original|choir|piano] [--tempo=100,80] [--dry-run]
+              [--dynamic=original|compress|pp|p|mp|mf|f]
               [--format=mp3|midi|both] [--bitrate=192|128|96|64] [--keep-unison] [--no-accompaniment]
               [--short-names] [--mscore=<MuseScore4.exe>] [--sampler=<MuseSampler-Ordner>]
 ```
@@ -61,6 +62,12 @@ Original bleibt unverändert.
   Metronom bleibt unberührt.
 - **Dynamik:** Jedes `<Dynamic>` bekommt dieselbe Stufe und Velocity, Crescendo-
   und Decrescendo-Gabeln (`<Spanner type="HairPin">`) werden entfernt.
+- **Dynamik gestaucht** („gestaucht (mp bis f)“ bzw. `--dynamic=compress`): Muse
+  Sounds steuert mit der Dynamik auch die Klangfarbe und klingt in p und pp dünn.
+  Darum wird ppp/pp/p zu mp, mp/mf zu mf und f/ff/fff zu f; Akzente wie sfz
+  bleiben. Gabeln bleiben, außer sie würden unter mp oder über f führen oder
+  Anfang und Ziel liegen danach auf derselben Stufe. Dort spielte MuseScore sonst
+  trotzdem eine Stufe leiser bzw. lauter. Das gilt auch für MIDI.
 - **Unisono:** Für jede Note wird Einsatz, Tonhöhe und Länge berechnet
   (gebundene Noten zählen als ein Ton, Vorschläge nicht). Singt ein anderer Part
   denselben Ton mit gleichem Einsatz und mindestens gleicher Länge, bekommt die
@@ -110,7 +117,7 @@ Original bleibt unverändert.
   noch geöffneten Datei bleiben vorhandene Tracks also unverändert.
   Mit eingeebneter Dynamik ist der Pegel fest: ein Durchlauf als MP3 mit
   der gewählten Bitrate (`-b`, Standard 128 kbps), `master.volumeDb` bleibt 0 dB.
-  Mit Original-Dynamik zwei Durchläufe:
+  Mit Original- oder gestauchter Dynamik zwei Durchläufe:
   1. WAV rendern und den Spitzenpegel messen
   2. `master.volumeDb` so setzen, dass die Spitze bei −1 dBFS liegt (Boost
      höchstens +24 dB), dann die MP3 rendern

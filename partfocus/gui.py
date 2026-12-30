@@ -28,7 +28,8 @@ BOOK = QSize(104, 128)
 BOOK_GAP = 10
 SAMPLE = ["Gesamt", "Sopran", "Alt", "Tenor", "Bass"]
 
-DYNAMICS = [("Original behalten", None), ("überall pp", "pp"), ("überall p", "p"),
+DYNAMICS = [("Original behalten", None), ("gestaucht (mp bis f)", core.COMPRESS),
+            ("überall pp", "pp"), ("überall p", "p"),
             ("überall mp", "mp"), ("überall mf", "mf"), ("überall f", "f")]
 OTHERS_WORDS = [(-31, "sehr leise"), (-21, "leise"), (-13, "mittel"), (-5, "deutlich")]  # bis zu diesem dB-Wert
 
@@ -331,7 +332,9 @@ class Window(QWidget):
             self.dynamic.addItem(label, level)
         saved = self.settings.value("dynamic", "mf")
         self.dynamic.setCurrentIndex(max(0, self.dynamic.findData(None if saved == "" else saved)))
-        self.dynamic.setToolTip("Dynamik einebnen, damit leise Stellen gut hörbar bleiben")
+        self.dynamic.setToolTip("Überall …: alles gleich laut, ohne Gabeln\n"
+                                "Gestaucht: laut und leise bleiben, aber nie unter mp, weil Muse Sounds dort\n"
+                                "dünn klingt; braucht wie „Original“ einen Messdurchlauf")
         self.sound = QComboBox()
         for key, label in core.SOUNDS.items():
             self.sound.addItem(label, key)
