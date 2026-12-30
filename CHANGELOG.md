@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/georg-pitterle/PartFocus/compare/v0.5.0...v0.6.0) (2026-12-30)
+
+
+### Features
+
+* compress dynamics to mp-f so quiet passages keep their sound ([29a80d7](https://github.com/georg-pitterle/PartFocus/commit/29a80d7509762ea4db2b2f024357059ee9db4b72))
+
 ## [0.5.0](https://github.com/georg-pitterle/PartFocus/compare/v0.4.0...v0.5.0) (2026-11-01)
 
 
