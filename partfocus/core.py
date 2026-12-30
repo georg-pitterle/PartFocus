@@ -2,9 +2,10 @@
 
 Pro Stimme eine MP3 (Zielstimme 0 dB, Rest Options.others_db) plus "Gesamt" (alle gleich laut).
 Dynamik wird eingeebnet: alle Dynamikzeichen -> Options.flat_dynamic, Gabeln entfernt.
+Oder gestaucht (COMPRESS): nur mp bis f, Gabeln bleiben, soweit sie in diesem Bereich liegen.
 Klang wählbar: Original, Muse Choir (Stimme nach Name/Instrument) oder Grand Piano für alle.
 MuseScore-3-Dateien (ohne audiosettings.json) werden vorher mit MuseScore 4 umgewandelt.
-Mit Original-Dynamik zwei Durchläufe: erst WAV zum Peak-Messen, dann MP3 mit Master-Gain auf PEAK_DBFS.
+Mit Original- oder gestauchter Dynamik zwei Durchläufe: erst WAV zum Peak-Messen, dann MP3 mit Master-Gain auf PEAK_DBFS.
 Mit eingeebneter Dynamik ist der Pegel fest: nur MP3, Master 0 dB.
 Tempo wählbar, auch mehrere Fassungen auf einmal (Options.tempos, Prozent vom Original); gemessen wird
 nur die schnellste, die anderen übernehmen ihren Pegel.
@@ -13,6 +14,7 @@ MIDI statt oder neben MP3 (Options.format): andere Stimmen leiser über die Velo
 Begleitung (Instrumente neben Gesangsstimmen, z. B. Klavier): kein eigener Track, läuft in jedem Track
 so laut wie die anderen Stimmen mit oder bleibt stumm (Options.accompaniment).
 Aufruf:  partfocus-cli [datei.mscz | ordner] [--sound=original|choir|piano] [--tempo=100,80] [--dry-run]
+         [--dynamic=original|compress|pp|p|mp|mf|f]
          [--format=mp3|midi|both] [--bitrate=128] [--keep-unison] [--no-accompaniment] [--short-names]
          [--mscore=MuseScore4.exe] [--sampler=MuseSampler-Ordner]
 Ausgabe: <ordner>/<stück>/<stück> - <Stimme>[ (<Klang>)][ (<Tempo>%)].mp3, MIDI ohne Klang als .mid
@@ -34,6 +36,10 @@ DEFAULT_TEMPO = 2.0  # Viertel pro Sekunde = 120 BPM, wenn die Partitur keine Te
 TEMPOS = (100, 90, 80, 70, 60, 50)  # wählbare Tempi in Prozent vom Original
 BITRATES = (192, 128, 96, 64)  # wählbare MP3-Bitraten in kbps; die Dateigröße wächst proportional
 VELOCITY = {"ppp": 16, "pp": 33, "p": 49, "mp": 64, "mf": 80, "f": 96, "ff": 112, "fff": 126}
+COMPRESS = "compress"  # Options.flat_dynamic: Dynamik auf COMPRESSED stauchen statt einebnen
+COMPRESSED = ("mp", "mf", "f")  # Muse Sounds klingt unter mp dünn und hauchig
+SQUASH = {"ppp": 0, "pp": 0, "p": 0, "mp": 1, "mf": 1, "f": 2, "ff": 2, "fff": 2}  # Index in COMPRESSED
+DYNAMICS = {"original": None, "compress": COMPRESS, "pp": "pp", "p": "p", "mp": "mp", "mf": "mf", "f": "f"}
 
 
 def _muse(uid: str, name: str, pack: str, setup: str) -> dict:
@@ -110,7 +116,7 @@ def missing_requirements(mscore: str = MSCORE, sampler: Path | None = None) -> l
 @dataclass
 class Options:
     others_db: float = -25.0
-    flat_dynamic: str | None = "mf"  # None = Original-Dynamik behalten
+    flat_dynamic: str | None = "mf"  # None = Original-Dynamik behalten, COMPRESS = stauchen
     sound: str = "original"  # Schlüssel aus SOUNDS
     tempos: tuple[int, ...] = (100,)  # eine Fassung pro Tempo, Prozent vom Original
     merge_unison: bool = True  # gleicher Ton in mehreren Parts erklingt nur einmal
@@ -206,6 +212,84 @@ def flatten_dynamics(mscx: str, level: str) -> str:
     return re.sub(r"(<Dynamic>.*?<velocity>)\d+(</velocity>)", rf"\g<1>{VELOCITY[level]}\g<2>", mscx, flags=re.S)
 
 
+def _hairpins(root: ET.Element, staff_part: list[str]) -> dict[str, list[tuple]]:
+    """partId -> [(Start, Ende, Richtung +1/-1, (Nr. Anfang, Nr. Ende))]; Nr. zählt alle Gabel-<Spanner>."""
+    number = {id(s): i for i, s in enumerate(root.iterfind(".//Spanner[@type='HairPin']"))}
+    begins, ends = [], {}
+    for staff_no, starts, measure_no, _, tick, _, el in list(_walk(root)):
+        if el.tag != "Spanner" or el.get("type") != "HairPin":
+            continue
+        side = el.find("next/location") if el.find("HairPin") is not None else el.find("prev/location")
+        if side is None:
+            continue
+        other = measure_no + int(side.findtext("measures", "0"))
+        if not 0 <= other < len(starts):
+            continue
+        there = starts[other] + tick - starts[measure_no] + Fraction(side.findtext("fractions", "0"))
+        if el.find("HairPin") is not None:
+            # Untertypen 0/2 = cresc. als Gabel/Linie, 1/3 = dim.
+            step = -1 if el.findtext("HairPin/subtype") in ("1", "3") else 1
+            begins.append((staff_no, tick, there, step, number[id(el)]))
+        else:
+            ends.setdefault((staff_no, there, tick), []).append(number[id(el)])
+    pins: dict[str, list[tuple]] = {}
+    for staff_no, begin, end, step, no in begins:
+        if ends.get((staff_no, begin, end)) and staff_no <= len(staff_part):
+            pins.setdefault(staff_part[staff_no - 1], []).append(
+                (begin, end, step, (no, ends[staff_no, begin, end].pop(0))))
+    return pins
+
+
+def _hairpins_out_of_range(root: ET.Element) -> set[int]:
+    """Nummern der Gabel-<Spanner>, die gestaucht nicht mehr passen; die Dynamikzeichen sind noch original.
+
+    Ohne Zielzeichen spielt MuseScore eine Gabel eine Stufe weit und bleibt dort: ein dim. ab mp fiele auf p.
+    Fallen Anfang und Ziel auf dieselbe Stufe, schwillt es trotzdem eine Stufe an und springt zurück.
+    """
+    staff_part = _staff_parts(root)
+    levels: dict[str, dict] = {}  # partId -> {Zeit: (Original-Stufe, gestauchte Stufe)}
+    names = list(SQUASH)
+    for staff_no, _, _, _, tick, _, el in _walk(root):
+        if el.tag == "Dynamic" and el.findtext("subtype") in SQUASH and staff_no <= len(staff_part):
+            name = el.findtext("subtype")
+            levels.setdefault(staff_part[staff_no - 1], {})[tick] = names.index(name), SQUASH[name]
+    drop = set()
+    for part, pins in _hairpins(root, staff_part).items():
+        known = levels.setdefault(part, {})
+        for begin, end, step, numbers in sorted(pins):
+            before = max((t for t in known if t <= begin), default=None)
+            original, level = known[before] if before is not None else (names.index("mf"), SQUASH["mf"])
+            target = known.get(end)
+            fits = 0 <= level + step < len(COMPRESSED)
+            if not fits or (target and target[0] != original and target[1] == level):
+                drop.update(numbers)
+            known.setdefault(end, (original + step, level + step if fits else level))
+    return drop
+
+
+def compress_dynamics(mscx: str) -> str:
+    """Dynamikzeichen auf mp bis f stauchen; Gabeln bleiben, wenn sie in diesem Bereich noch etwas bewirken.
+
+    Akzente wie sfz bleiben unverändert.
+    """
+    root = ET.fromstring(mscx)
+    drop = _hairpins_out_of_range(root)
+    pin = re.compile(r"\s*<Spanner type=\"HairPin\">.*?</Spanner>", flags=re.S)
+    # Die Nummern gelten für den Text nur, wenn jede Gabel dort genau so steht.
+    if drop and len(pin.findall(mscx)) == len(root.findall(".//Spanner[@type='HairPin']")):
+        count = iter(range(len(mscx)))
+        mscx = pin.sub(lambda m: "" if next(count) in drop else m[0], mscx)
+
+    def squash(m: re.Match) -> str:
+        name = re.search(r"<subtype>(\w+)</subtype>", m[0])
+        if not name or name[1] not in SQUASH:
+            return m[0]
+        level = COMPRESSED[SQUASH[name[1]]]
+        text = m[0].replace(name[0], f"<subtype>{level}</subtype>")
+        return re.sub(r"<velocity>\d+</velocity>", f"<velocity>{VELOCITY[level]}</velocity>", text)
+    return re.sub(r"<Dynamic>.*?</Dynamic>", squash, mscx, flags=re.S)
+
+
 def slow_tempo(mscx: str, percent: int) -> str:
     """Alle Tempoangaben auf `percent` Prozent; Gabeln wie rit./accel. sind relativ und skalieren mit.
 
@@ -235,23 +319,23 @@ GRACE = {"acciaccatura", "appoggiatura", "grace4", "grace16", "grace32", "grace8
          "grace32after"}
 
 
-def _sounding_notes(root: ET.Element):
-    """(System-Nr., Start, Ende, Tonhöhe, [Notennummern]) pro erklingendem Ton.
+def _walk(root: ET.Element):
+    """(System-Nr., Taktanfänge, Takt-Nr., Stimme, Zeit, Länge, Element) für alles in den Stimmen, in Dateireihenfolge.
 
-    Gebundene Noten sind ein Ton. Notennummer = Position unter allen <Note> im Dokument.
-    Vorschläge und Noten mit <play>0</play> zählen nicht.
+    Taktanfänge ist die Liste bis zum aktuellen Takt und wächst beim Durchlauf mit; wer erst alles sammelt,
+    findet darin am Ende auch die späteren Takte und das Ende des letzten.
     """
-    number = {id(n): i for i, n in enumerate(root.iter("Note"))}
     sig = Fraction(4, 4)
     for el in root.iter("TimeSig"):  # Taktart vor dem ersten Takt (falls schon im Kopf)
         sig = Fraction(int(el.findtext("sigN")), int(el.findtext("sigD")))
         break
     for staff_no, staff in enumerate(root.find("Score").findall("Staff"), 1):
-        start, measure_sig, open_ties, tones = Fraction(0), sig, {}, []
-        for measure in staff.findall("Measure"):
+        starts, measure_sig = [Fraction(0)], sig
+        for measure_no, measure in enumerate(staff.findall("Measure")):
             for voice_no, voice in enumerate(measure.findall("voice")):
-                tick, ratio = start, [Fraction(1)]
+                tick, ratio = starts[measure_no], [Fraction(1)]
                 for el in voice:
+                    length = Fraction(0)
                     if el.tag == "TimeSig":
                         measure_sig = Fraction(int(el.findtext("sigN")), int(el.findtext("sigD")))
                     elif el.tag == "Tuplet":
@@ -259,7 +343,7 @@ def _sounding_notes(root: ET.Element):
                     elif el.tag == "endTuplet":
                         ratio.pop()
                     elif el.tag == "location":
-                        tick += Fraction(el.findtext("fractions", "0"))
+                        length = Fraction(el.findtext("fractions", "0"))
                     elif el.tag in ("Chord", "Rest"):
                         if any(c.tag in GRACE for c in el):
                             continue
@@ -269,22 +353,34 @@ def _sounding_notes(root: ET.Element):
                         else:
                             dots = int(el.findtext("dots", "0"))
                             length = DURATIONS[kind] * (2 - Fraction(1, 2 ** dots)) * ratio[-1]
-                        for note in el.findall("Note") if el.tag == "Chord" else ():
-                            if note.findtext("play") == "0":
-                                continue
-                            pitch = int(note.findtext("pitch"))
-                            tied_on = any(s.find("next") is not None for s in note.findall("Spanner[@type='Tie']"))
-                            tone = open_ties.pop((voice_no, tick, pitch), None)
-                            if tone is None:
-                                tone = [staff_no, tick, tick + length, pitch, []]
-                                tones.append(tone)
-                            tone[2] = tick + length
-                            tone[4].append(number[id(note)])
-                            if tied_on:
-                                open_ties[(voice_no, tick + length, pitch)] = tone
-                        tick += length
-            start += Fraction(measure.get("len")) if measure.get("len") else measure_sig
-        yield from tones
+                    yield staff_no, starts, measure_no, voice_no, tick, length, el
+                    tick += length
+            starts.append(starts[-1] + (Fraction(measure.get("len")) if measure.get("len") else measure_sig))
+
+
+def _sounding_notes(root: ET.Element):
+    """(System-Nr., Start, Ende, Tonhöhe, [Notennummern]) pro erklingendem Ton.
+
+    Gebundene Noten sind ein Ton. Notennummer = Position unter allen <Note> im Dokument.
+    Vorschläge und Noten mit <play>0</play> zählen nicht.
+    """
+    number = {id(n): i for i, n in enumerate(root.iter("Note"))}
+    open_ties, tones = {}, []
+    for staff_no, _, _, voice_no, tick, length, el in _walk(root):
+        for note in el.findall("Note") if el.tag == "Chord" else ():
+            if note.findtext("play") == "0":
+                continue
+            pitch = int(note.findtext("pitch"))
+            tied_on = any(s.find("next") is not None for s in note.findall("Spanner[@type='Tie']"))
+            tone = open_ties.pop((staff_no, voice_no, tick, pitch), None)
+            if tone is None:
+                tone = [staff_no, tick, tick + length, pitch, []]
+                tones.append(tone)
+            tone[2] = tick + length
+            tone[4].append(number[id(note)])
+            if tied_on:
+                open_ties[(staff_no, voice_no, tick + length, pitch)] = tone
+    return tones
 
 
 def _staff_parts(root: ET.Element) -> list[str]:
@@ -384,7 +480,9 @@ def write_variant(src: Path, dst: Path, audio: dict, target: str | None, opts: O
                 data = json.dumps(a, indent=4).encode()
             elif item.filename.endswith(".mscx") and "/" not in item.filename:
                 mscx = data.decode("utf-8")
-                if opts.flat_dynamic:
+                if opts.flat_dynamic == COMPRESS:
+                    mscx = compress_dynamics(mscx)
+                elif opts.flat_dynamic:
                     mscx = flatten_dynamics(mscx, opts.flat_dynamic)
                 if opts.merge_unison:
                     mscx = merge_unison(mscx, target)
@@ -536,7 +634,8 @@ def export(scores: list[Path], opts: Options,
         # Gemessen wird nur die schnellste Fassung, die langsameren übernehmen ihren Pegel.
         # MIDI hat keinen Pegel; bei "beides" teilen sich MP3 und MIDI dieselbe Variante.
         mp3s = [j for j in jobs if not j["midi"]]
-        probes = [j for j in mp3s if j["tempo"] == max(opts.tempos)] if opts.flat_dynamic is None else []
+        varying = opts.flat_dynamic in (None, COMPRESS)
+        probes = [j for j in mp3s if j["tempo"] == max(opts.tempos)] if varying else []
         measured = len(probes)
         total = measured + len(jobs)
         for i, j in enumerate(jobs):
@@ -595,6 +694,10 @@ def main():
             opts.tempos = tuple(int(t) for t in a.split("=", 1)[1].split(",") if t.strip())
             if not opts.tempos or not all(0 < t <= 100 for t in opts.tempos):
                 sys.exit("--tempo erwartet Prozentwerte bis 100, z. B. --tempo=100,80")
+        elif a.startswith("--dynamic="):
+            if a.split("=", 1)[1] not in DYNAMICS:
+                sys.exit(f"--dynamic muss einer von {', '.join(DYNAMICS)} sein")
+            opts.flat_dynamic = DYNAMICS[a.split("=", 1)[1]]
         elif a.startswith("--format="):
             opts.format = a.split("=", 1)[1]
             if opts.format not in FORMATS:

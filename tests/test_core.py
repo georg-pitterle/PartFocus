@@ -93,6 +93,74 @@ def test_flatten_dynamics_keeps_xml_valid():
     ET.fromstring(core.flatten_dynamics(MSCX_MS4, "p"))
 
 
+def _dyn(level):
+    return f"<Dynamic><subtype>{level}</subtype><velocity>1</velocity></Dynamic>" if level else ""
+
+
+def _hairpin_score(*bars, staves=1):
+    """Pro Takt (Dynamik, Gabel): Gabel 0 = cresc., 1 = dim., reicht genau bis zum nächsten Takt."""
+    xml, open_pin = "", False
+    for level, pin in bars:
+        end = '<Spanner type="HairPin"><prev><location><measures>-1</measures></location></prev></Spanner>'
+        begin = (f'<Spanner type="HairPin"><HairPin><subtype>{pin}</subtype></HairPin>'
+                 "<next><location><measures>1</measures></location></next></Spanner>")
+        xml += (f"<Measure><voice>{_dyn(level)}{end if open_pin else ''}{begin if pin is not None else ''}"
+                "<Rest><durationType>measure</durationType></Rest></voice></Measure>")
+        open_pin = pin is not None
+    parts = "<Part id=\"1\">" + "<Staff/>" * staves + "</Part>"
+    return f"<museScore><Score>{parts}{''.join(f'<Staff>{xml}</Staff>' for _ in range(staves))}</Score></museScore>"
+
+
+@pytest.mark.parametrize("level, expected", [("ppp", "mp"), ("pp", "mp"), ("p", "mp"), ("mp", "mf"), ("mf", "mf"),
+                                             ("f", "f"), ("ff", "f"), ("fff", "f")])
+def test_compress_dynamics_maps_levels(level, expected):
+    out = core.compress_dynamics(_hairpin_score((level, None)))
+    assert f"<subtype>{expected}</subtype><velocity>{core.VELOCITY[expected]}</velocity>" in out
+
+
+def test_compress_dynamics_keeps_accents():
+    score = _hairpin_score(("sfz", None))
+    assert core.compress_dynamics(score) == score
+
+
+def test_compress_dynamics_does_not_borrow_velocity_of_next_dynamic():
+    score = _hairpin_score(("pp", None), ("sfz", None)).replace("<velocity>1</velocity>", "", 1)
+    assert "<subtype>sfz</subtype><velocity>1</velocity>" in core.compress_dynamics(score)
+
+
+@pytest.mark.parametrize("bars, kept", [
+    ([("p", 0), ("f", None)], 1),  # mp < f
+    ([("p", 0), ("mf", None)], 1),  # mp < mf
+    ([("ff", 1), ("p", None)], 1),  # f > mp
+    ([("pp", 0), ("p", None)], 0),  # beide mp
+    ([("ff", 1), ("f", None)], 0),  # beide f
+    ([("p", 1), (None, None)], 0),  # fiele unter mp
+    ([("f", 0), (None, None)], 0),  # stiege über f
+    ([("p", 0), (None, 1), (None, None)], 2),  # Schwelltöne bleiben: mp < mf > mp
+    ([(None, 1), (None, 1), (None, None)], 1),  # ohne Angabe mf: das zweite dim. fiele unter mp
+    ([("p", 0), ("p", None)], 1),  # so notiert, also kein Ergebnis des Stauchens
+])
+def test_compress_dynamics_keeps_only_hairpins_inside_range(bars, kept):
+    import xml.etree.ElementTree as ET
+
+    out = core.compress_dynamics(_hairpin_score(*bars))
+    assert len(ET.fromstring(out).findall(".//Spanner")) == 2 * kept
+
+
+def test_compress_dynamics_counts_parallel_hairpins_of_one_part_once():
+    out = core.compress_dynamics(_hairpin_score(("p", 0), (None, 0), (None, None), staves=2))
+    assert out.count("<HairPin>") == 4  # mp < mf < f auf beiden Systemen
+
+
+def test_write_variant_compresses_dynamics(ms4, tmp_path):
+    with zipfile.ZipFile(ms4) as z:
+        audio = core.load_audio(z)
+    dst = tmp_path / "v.mscz"
+    core.write_variant(ms4, dst, audio, None, core.Options(flat_dynamic=core.COMPRESS))
+    mscx = read_variant(dst)[1]
+    assert "<subtype>mp</subtype>" in mscx and "<subtype>f</subtype>" in mscx
+
+
 # --- Tempo -----------------------------------------------------------------
 
 MSCX_TEMPO = """<museScore version="4.70"><Score>
@@ -471,10 +539,11 @@ def fake_render(calls):
     return render
 
 
-def test_export_measures_peak_with_original_dynamics(ms4, monkeypatch):
+@pytest.mark.parametrize("dynamic", [None, core.COMPRESS])
+def test_export_measures_peak_with_varying_dynamics(ms4, monkeypatch, dynamic):
     calls = []
     monkeypatch.setattr(core, "render", fake_render(calls))
-    results = core.export([ms4], core.Options(flat_dynamic=None))
+    results = core.export([ms4], core.Options(flat_dynamic=dynamic))
     assert calls == [[".wav"] * 4, [".mp3"] * 4]
     assert results[0].gain == pytest.approx(core.PEAK_DBFS + 6.0206, abs=1e-3)
     assert all(r.ok for r in results)
